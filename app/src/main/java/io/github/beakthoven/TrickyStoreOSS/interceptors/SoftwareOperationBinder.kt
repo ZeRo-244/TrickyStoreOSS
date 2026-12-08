@@ -122,11 +122,17 @@ private fun effectiveOperationParameters(
         else keyParams.digest.firstOrNull() ?: KeymasterDefs.KM_DIGEST_NONE
     val mgfDigest = if (op.mgfDigestSpecified) op.mgfDigest else KeymasterDefs.KM_DIGEST_SHA1
     val usesDigest = purpose == KeyPurpose.SIGN || (keyParams.algorithm == Algorithm.RSA && padding == KeymasterDefs.KM_PAD_RSA_OAEP)
+    // KeyMint allows DIGEST_NONE for signing with EC keys (the input is signed as-is, i.e. it is already a
+    // digest) and with RSA keys without PSS padding. Conscrypt relies on the EC case for TLS client
+    // authentication: it signs the handshake hash with NONEwithECDSA.
+    val signsWithoutDigest =
+        purpose == KeyPurpose.SIGN && digest == KeymasterDefs.KM_DIGEST_NONE &&
+            (keyParams.algorithm == Algorithm.EC ||
+                (keyParams.algorithm == Algorithm.RSA && padding != KeymasterDefs.KM_PAD_RSA_PSS))
     val digestError =
         if (
             usesDigest && (digestNameOrNull(digest) == null || digest == KeymasterDefs.KM_DIGEST_NONE) &&
-                !(keyParams.algorithm == Algorithm.RSA && purpose == KeyPurpose.SIGN &&
-                    padding != KeymasterDefs.KM_PAD_RSA_PSS && digest == KeymasterDefs.KM_DIGEST_NONE)
+                !signsWithoutDigest
         ) KeymasterDefs.KM_ERROR_UNSUPPORTED_DIGEST
         else if (
             keyParams.algorithm == Algorithm.RSA && padding == KeymasterDefs.KM_PAD_RSA_PSS &&
