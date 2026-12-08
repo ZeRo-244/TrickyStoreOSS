@@ -73,22 +73,42 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         private fun softwarePolicySupported(params: Array<KeyParameter>): Boolean {
             val noAuth = params.filter { it.tag == Tag.NO_AUTH_REQUIRED }
             if (noAuth.size != 1 || runCatching { !noAuth.single().value.boolValue }.getOrDefault(true)) return false
-            return params.none {
-                it.tag == Tag.USER_SECURE_ID ||
-                    it.tag == Tag.USER_AUTH_TYPE ||
-                    it.tag == Tag.AUTH_TIMEOUT ||
-                    it.tag == Tag.ALLOW_WHILE_ON_BODY ||
-                    it.tag == Tag.TRUSTED_USER_PRESENCE_REQUIRED ||
-                    it.tag == Tag.TRUSTED_CONFIRMATION_REQUIRED ||
-                    it.tag == Tag.UNLOCKED_DEVICE_REQUIRED ||
-                    it.tag == Tag.EARLY_BOOT_ONLY ||
-                    it.tag == Tag.ROLLBACK_RESISTANCE ||
-                    it.tag == Tag.STORAGE_KEY ||
-                    it.tag == Tag.IDENTITY_CREDENTIAL_KEY ||
-                    it.tag == Tag.MIN_SECONDS_BETWEEN_OPS ||
-                    it.tag == Tag.MAX_USES_PER_BOOT
-            }
+            return params.none { it.tag in USER_AUTH_POLICY_TAGS || it.tag in OTHER_UNSUPPORTED_POLICY_TAGS }
         }
+
+        /**
+         * Whether a key that [softwarePolicySupported] rejects only because of a user authentication policy
+         * (PIN/pattern/biometric binding, lock state) may still be generated in software.
+         *
+         * Generate-mode targets (`package!` in target.txt) exist for devices whose TEE cannot generate attested
+         * keys. Forwarding such a key to the real keystore fails there with ERROR_ATTESTATION_KEYS_NOT_PROVISIONED,
+         * which breaks apps that bind an attested key to the user's lock screen (e.g. eID apps). The software key
+         * does not enforce the user authentication itself; the app's own prompt still runs.
+         */
+        private fun userAuthPolicyOnly(params: Array<KeyParameter>): Boolean =
+            params.none { it.tag in OTHER_UNSUPPORTED_POLICY_TAGS } &&
+                params.count { it.tag == Tag.NO_AUTH_REQUIRED } <= 1
+
+        private val USER_AUTH_POLICY_TAGS =
+            setOf(
+                Tag.USER_SECURE_ID,
+                Tag.USER_AUTH_TYPE,
+                Tag.AUTH_TIMEOUT,
+                Tag.ALLOW_WHILE_ON_BODY,
+                Tag.UNLOCKED_DEVICE_REQUIRED,
+            )
+
+        private val OTHER_UNSUPPORTED_POLICY_TAGS =
+            setOf(
+                Tag.TRUSTED_USER_PRESENCE_REQUIRED,
+                Tag.TRUSTED_CONFIRMATION_REQUIRED,
+                Tag.EARLY_BOOT_ONLY,
+                Tag.ROLLBACK_RESISTANCE,
+                Tag.STORAGE_KEY,
+                Tag.IDENTITY_CREDENTIAL_KEY,
+                Tag.MIN_SECONDS_BETWEEN_OPS,
+                Tag.MAX_USES_PER_BOOT,
+            )
 
         @Keep val keys = ConcurrentHashMap<Key, Info>()
 
@@ -369,8 +389,15 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 val hasLeafTarget = PkgConfig.needHack(callingUid)
                 if (!hasSoftwareTarget && !hasLeafTarget) return Skip
                 if (!softwarePolicySupported(params)) {
-                    Logger.i("Forwarding unsupported or incomplete authorization policy uid=$callingUid")
-                    return Skip
+                    if (hasSoftwareTarget && userAuthPolicyOnly(params)) {
+                        Logger.i(
+                            "Generating user-auth-bound key in software for generate target uid=$callingUid " +
+                                "(authentication not enforced by TrickyStore)"
+                        )
+                    } else {
+                        Logger.i("Forwarding unsupported or incomplete authorization policy uid=$callingUid")
+                        return Skip
+                    }
                 }
                 val kgp = CertificateGen.KeyGenParameters(params)
                 val challenge = kgp.attestationChallenge
@@ -488,7 +515,9 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                     return@runCatching errorReply(ResponseCode.PERMISSION_DENIED, "USE permission not granted")
                 }
                 val info = resolved.info
-                if (!info.params.noAuthRequiredIsValid) {
+                // Generate targets may hold user-auth-bound software keys (see userAuthPolicyOnly), whose
+                // authentication TrickyStore cannot enforce; refusing them here would make those keys unusable.
+                if (!info.params.noAuthRequiredIsValid && !PkgConfig.needGenerate(callingUid)) {
                     return@runCatching errorReply(ResponseCode.PERMISSION_DENIED, "Legacy or unsupported authorization policy")
                 }
                 val opParams = data.createTypedArray(KeyParameter.CREATOR) ?: emptyArray<KeyParameter>()
